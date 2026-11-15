@@ -37,6 +37,8 @@ dependencies:
   path: ^1.9.0
   intl: ^0.19.0
   shared_preferences: ^2.3.4
+  exif: ^3.3.0
+  crypto: ^3.0.8
 
 dev_dependencies:
   flutter_test:

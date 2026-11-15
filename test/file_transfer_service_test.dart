@@ -1,6 +1,8 @@
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:iphone_img_transfer/file_transfer_service.dart';
+import 'package:iphone_img_transfer/photo_metadata.dart';
 import 'package:path/path.dart' as p;
 
 void main() {
@@ -228,8 +230,280 @@ void main() {
         expect(await targetFile.length(), equals(await file.length()));
       });
     });
+
+    // --- Step 1: 子資料夾、拍攝時間、原況照片、SHA-256 ---
+    group('Recursive scan', () {
+      test('transfers photos inside nested folders (DCIM/100APPLE)', () async {
+        final nested = Directory(p.join(sourcePath, 'DCIM', '100APPLE'));
+        await nested.create(recursive: true);
+        final file = File(p.join(nested.path, 'IMG_0001.JPG'));
+        await file.writeAsString('nested');
+        await file.setLastModified(DateTime(2023, 4, 5));
+
+        _start(service, sourcePath, targetPath);
+        await _waitFor(
+          () => File(
+            p.join(targetPath, '2023', '04', 'IMG_0001.JPG'),
+          ).existsSync(),
+        );
+      });
+
+      test('skips hidden folders and system folders', () async {
+        for (final dir in ['.thumbnails', r'$RECYCLE.BIN', '_duplicates']) {
+          final d = Directory(p.join(sourcePath, dir));
+          await d.create();
+          await File(p.join(d.path, 'x.jpg')).writeAsString(dir);
+        }
+        _start(service, sourcePath, targetPath);
+        await Future.delayed(const Duration(milliseconds: 400));
+        expect(Directory(targetPath).listSync(), isEmpty);
+      });
+
+      test(
+        'does not rescan a target folder located inside the source',
+        () async {
+          final innerTarget = p.join(sourcePath, 'organized');
+          final file = File(p.join(sourcePath, 'a.jpg'));
+          await file.writeAsString('a');
+          await file.setLastModified(DateTime(2022, 1, 1));
+
+          _start(service, sourcePath, innerTarget);
+          final dest = File(p.join(innerTarget, '2022', '01', 'a.jpg'));
+          await _waitFor(() => dest.existsSync());
+          await Future.delayed(const Duration(milliseconds: 400));
+
+          final copies = Directory(
+            innerTarget,
+          ).listSync(recursive: true).whereType<File>().toList();
+          expect(copies.map((f) => p.basename(f.path)), ['a.jpg']);
+        },
+      );
+
+      test(
+        'same file name in two sub folders: both kept, none overwritten',
+        () async {
+          for (final (dir, content) in [
+            ('100APPLE', 'phone A'),
+            ('101APPLE', 'phone B'),
+          ]) {
+            final d = Directory(p.join(sourcePath, dir));
+            await d.create();
+            final f = File(p.join(d.path, 'IMG_0001.JPG'));
+            await f.writeAsString(content);
+            await f.setLastModified(DateTime(2021, 6, 1));
+          }
+          _start(service, sourcePath, targetPath);
+          final month = Directory(p.join(targetPath, '2021', '06'));
+          await _waitFor(
+            () => month.existsSync() && month.listSync().length == 2,
+          );
+          await Future.delayed(const Duration(milliseconds: 300));
+
+          final contents = month
+              .listSync()
+              .whereType<File>()
+              .map((f) => f.readAsStringSync())
+              .toSet();
+          expect(contents, {'phone A', 'phone B'});
+        },
+      );
+    });
+
+    group('Capture date', () {
+      test('uses EXIF DateTimeOriginal instead of modified time', () async {
+        final file = File(p.join(sourcePath, 'exif.jpg'));
+        await file.writeAsBytes(_jpegWithExifDate('2019:08:20 10:11:12'));
+        await file.setLastModified(DateTime(2024, 1, 1));
+
+        _start(service, sourcePath, targetPath);
+        await _waitFor(
+          () => File(p.join(targetPath, '2019', '08', 'exif.jpg')).existsSync(),
+        );
+      });
+
+      test('uses QuickTime creation time for videos', () async {
+        final file = File(p.join(sourcePath, 'clip.mov'));
+        await file.writeAsBytes(
+          _movWithCreation(DateTime.utc(2020, 7, 15, 12)),
+        );
+        await file.setLastModified(DateTime(2024, 1, 1));
+
+        _start(service, sourcePath, targetPath);
+        await _waitFor(
+          () => File(p.join(targetPath, '2020', '07', 'clip.mov')).existsSync(),
+        );
+      });
+
+      test(
+        'Live Photo video follows its photo, even with delete enabled',
+        () async {
+          final photo = File(p.join(sourcePath, 'IMG_5000.JPG'));
+          await photo.writeAsBytes(_jpegWithExifDate('2018:12:31 23:59:00'));
+          final video = File(p.join(sourcePath, 'IMG_5000.MOV'));
+          await video.writeAsString('no mvhd box here');
+          await photo.setLastModified(DateTime(2024, 1, 1));
+          await video.setLastModified(DateTime(2024, 1, 1));
+
+          _start(service, sourcePath, targetPath, delete: true);
+          await _waitFor(
+            () =>
+                File(
+                  p.join(targetPath, '2018', '12', 'IMG_5000.JPG'),
+                ).existsSync() &&
+                File(
+                  p.join(targetPath, '2018', '12', 'IMG_5000.MOV'),
+                ).existsSync(),
+          );
+        },
+      );
+
+      test('parseExifDateTime handles valid and empty values', () {
+        expect(
+          parseExifDateTime('2024:05:12 14:33:21'),
+          DateTime(2024, 5, 12, 14, 33, 21),
+        );
+        expect(parseExifDateTime('0000:00:00 00:00:00'), isNull);
+        expect(parseExifDateTime('garbage'), isNull);
+        expect(parseExifDateTime(null), isNull);
+      });
+    });
+
+    group('SHA-256 verification', () {
+      test(
+        'same name and size but different content is renamed, not skipped',
+        () async {
+          final existing = File(p.join(targetPath, '2022', '02', 'same.jpg'));
+          await existing.create(recursive: true);
+          await existing.writeAsString('AAAA');
+          final file = File(p.join(sourcePath, 'same.jpg'));
+          await file.writeAsString('BBBB');
+          await file.setLastModified(DateTime(2022, 2, 2));
+
+          _start(service, sourcePath, targetPath, delete: true);
+          final renamed = File(p.join(targetPath, '2022', '02', 'same_1.jpg'));
+          await _waitFor(() => renamed.existsSync() && !file.existsSync());
+          expect(existing.readAsStringSync(), 'AAAA');
+          expect(renamed.readAsStringSync(), 'BBBB');
+        },
+      );
+
+      test('identical content at destination is skipped', () async {
+        final existing = File(p.join(targetPath, '2022', '02', 'dup.jpg'));
+        await existing.create(recursive: true);
+        await existing.writeAsString('SAME');
+        final file = File(p.join(sourcePath, 'dup.jpg'));
+        await file.writeAsString('SAME');
+        await file.setLastModified(DateTime(2022, 2, 2));
+
+        final transferred = <String>[];
+        service.onFileTransferred = transferred.add;
+        _start(service, sourcePath, targetPath);
+        await _waitFor(() => transferred.isNotEmpty);
+        expect(
+          Directory(p.join(targetPath, '2022', '02')).listSync().length,
+          1,
+        );
+      });
+
+      test('keeps the original modified time on the copy', () async {
+        final file = File(p.join(sourcePath, 'time.jpg'));
+        await file.writeAsString('t');
+        final when = DateTime(2020, 3, 3, 3, 3, 3);
+        await file.setLastModified(when);
+
+        _start(service, sourcePath, targetPath);
+        final dest = File(p.join(targetPath, '2020', '03', 'time.jpg'));
+        await _waitFor(() => dest.existsSync());
+        await Future.delayed(const Duration(milliseconds: 100));
+        expect(
+          dest.lastModifiedSync().difference(when).inSeconds.abs(),
+          lessThan(2),
+        );
+      });
+    });
   });
 }
 
 String _year() => DateTime.now().year.toString();
 String _month() => DateTime.now().month.toString().padLeft(2, '0');
+
+void _start(
+  FileTransferService s,
+  String source,
+  String target, {
+  bool delete = false,
+}) {
+  s.start(
+    sourcePath: source,
+    targetPath: target,
+    deleteAfterTransfer: delete,
+    scanInterval: const Duration(milliseconds: 50),
+  );
+}
+
+Future<void> _waitFor(
+  bool Function() condition, {
+  Duration timeout = const Duration(seconds: 5),
+}) async {
+  final end = DateTime.now().add(timeout);
+  while (!condition()) {
+    if (DateTime.now().isAfter(end)) {
+      fail('condition not met within $timeout');
+    }
+    await Future.delayed(const Duration(milliseconds: 20));
+  }
+}
+
+/// 最小的 JPEG：SOI + APP1(EXIF, 只有 DateTimeOriginal) + EOI。
+List<int> _jpegWithExifDate(String date) {
+  final tiff = BytesBuilder();
+  void u16(int v) => tiff.add([v & 0xff, v >> 8]);
+  void u32(int v) =>
+      tiff.add([v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, v >> 24]);
+  tiff.add('II*\x00'.codeUnits);
+  u32(8); // IFD0 offset
+  // IFD0: 1 entry -> ExifIFD pointer
+  u16(1);
+  u16(0x8769);
+  u16(4);
+  u32(1);
+  u32(26);
+  u32(0);
+  // ExifIFD at 26: 1 entry -> DateTimeOriginal
+  u16(1);
+  u16(0x9003);
+  u16(2);
+  u32(20);
+  u32(44);
+  u32(0);
+  tiff.add([...date.codeUnits, 0]); // at 44, 20 bytes
+  final payload = [...'Exif\x00\x00'.codeUnits, ...tiff.toBytes()];
+  final len = payload.length + 2;
+  return [0xFF, 0xD8, 0xFF, 0xE1, len >> 8, len & 0xff, ...payload, 0xFF, 0xD9];
+}
+
+/// 最小的 MOV：ftyp + moov(mvhd v0)。
+List<int> _movWithCreation(DateTime utc) {
+  final secs = utc.difference(DateTime.utc(1904)).inSeconds;
+  List<int> box(String type, List<int> body) {
+    final size = body.length + 8;
+    return [
+      size >> 24,
+      (size >> 16) & 0xff,
+      (size >> 8) & 0xff,
+      size & 0xff,
+      ...type.codeUnits,
+      ...body,
+    ];
+  }
+
+  final mvhd = List<int>.filled(100, 0);
+  mvhd[4] = (secs >> 24) & 0xff;
+  mvhd[5] = (secs >> 16) & 0xff;
+  mvhd[6] = (secs >> 8) & 0xff;
+  mvhd[7] = secs & 0xff;
+  return [
+    ...box('ftyp', 'qt  \x00\x00\x00\x00qt  '.codeUnits),
+    ...box('moov', box('mvhd', mvhd)),
+  ];
+}
