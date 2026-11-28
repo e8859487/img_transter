@@ -2,11 +2,14 @@ import 'dart:io';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'file_transfer_service.dart';
+import 'hash_index.dart';
+import 'trash.dart';
 
 // Keys for SharedPreferences
 const _keySourcePath = 'source_path';
 const _keyTargetPath = 'target_path';
 const _keyDeleteAfterTransfer = 'delete_after_transfer';
+const _keyDuplicateExpanded = 'duplicate_section_expanded';
 
 // SharedPreferences instance provider
 final sharedPreferencesProvider = Provider<SharedPreferences>((ref) {
@@ -35,6 +38,24 @@ final deleteAfterTransferProvider =
     });
 
 final monitoringProvider = StateProvider<bool>((ref) => false);
+
+/// 「找重複檔案」區塊是否展開（預設收合，會記住）。
+final duplicateSectionExpandedProvider =
+    StateNotifierProvider<_PersistentBoolNotifier, bool>((ref) {
+      final prefs = ref.watch(sharedPreferencesProvider);
+      return _PersistentBoolNotifier(prefs, _keyDuplicateExpanded);
+    });
+
+/// 找重複檔案的 hash 索引。main() 會換成 App support 目錄裡的 SQLite 檔；
+/// 沒有覆寫時（例如測試）用記憶體裡的資料庫。
+final hashIndexProvider = Provider<HashIndex>((ref) {
+  final index = HashIndex.inMemory();
+  ref.onDispose(index.close);
+  return index;
+});
+
+/// 移到垃圾桶的函式。測試可覆寫，不碰真正的垃圾桶。
+final trashFunctionProvider = Provider<TrashFunction>((ref) => moveToTrash);
 
 // --- Transfer counter & transferred files tracking ---
 
@@ -169,7 +190,7 @@ final transferLogsProvider = StateNotifierProvider<LogNotifier, List<String>>(
 // --- File transfer service ---
 
 final fileTransferServiceProvider = Provider<FileTransferService>((ref) {
-  final service = FileTransferService();
+  final service = FileTransferService(trash: ref.read(trashFunctionProvider));
 
   service.onLog = (message) {
     ref.read(transferLogsProvider.notifier).add(message);
@@ -178,6 +199,12 @@ final fileTransferServiceProvider = Provider<FileTransferService>((ref) {
   service.onFileTransferred = (sourcePath) {
     ref.read(transferCountProvider.notifier).state++;
     ref.read(transferredFilesProvider.notifier).add(sourcePath);
+  };
+
+  service.onFileVerified = (destPath, size, mtime, sha256) {
+    ref
+        .read(hashIndexProvider)
+        .recordFile(path: destPath, size: size, mtime: mtime, sha256: sha256);
   };
 
   service.onTransferProgress = (fileName, progress) {

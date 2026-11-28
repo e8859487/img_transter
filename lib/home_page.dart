@@ -2,6 +2,8 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:file_picker/file_picker.dart';
+import 'duplicate_provider.dart';
+import 'duplicate_section.dart';
 import 'transfer_provider.dart';
 
 class HomePage extends ConsumerWidget {
@@ -16,6 +18,9 @@ class HomePage extends ConsumerWidget {
     final logs = ref.watch(transferLogsProvider);
     final transferCount = ref.watch(transferCountProvider);
     final transferredFiles = ref.watch(transferredFilesProvider);
+    final duplicateExpanded = ref.watch(duplicateSectionExpandedProvider);
+    // 找重複檔案掃描或刪除中不能開始監控
+    final duplicateBusy = ref.watch(duplicateProvider.select((s) => s.isBusy));
 
     // Check path existence for UI indicators
     final sourceExists =
@@ -102,7 +107,10 @@ class HomePage extends ConsumerWidget {
                   const SizedBox(width: 8),
                 ],
                 ElevatedButton.icon(
-                  onPressed: (sourcePath != null && targetPath != null)
+                  onPressed:
+                      (sourcePath != null &&
+                          targetPath != null &&
+                          (isMonitoring || !duplicateBusy))
                       ? () => _toggleMonitoring(context, ref)
                       : null,
                   icon: Icon(isMonitoring ? Icons.stop : Icons.play_arrow),
@@ -284,8 +292,8 @@ class HomePage extends ConsumerWidget {
                             isPaused
                                 ? Colors.orange.shade400
                                 : queueSize > 0
-                                    ? Colors.blue.shade600
-                                    : Colors.grey.shade400,
+                                ? Colors.blue.shade600
+                                : Colors.grey.shade400,
                           ),
                         ),
                       ),
@@ -348,6 +356,7 @@ class HomePage extends ConsumerWidget {
             ),
             const SizedBox(height: 8),
             Expanded(
+              flex: 1,
               child: Container(
                 width: double.infinity,
                 decoration: BoxDecoration(
@@ -380,6 +389,13 @@ class HomePage extends ConsumerWidget {
                       ),
               ),
             ),
+
+            // 找重複檔案（預設收合）
+            const SizedBox(height: 12),
+            if (duplicateExpanded)
+              const Expanded(flex: 3, child: DuplicateSection())
+            else
+              const DuplicateSection(),
           ],
         ),
       ),
@@ -479,7 +495,10 @@ class HomePage extends ConsumerWidget {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('確認刪除'),
-        content: Text('確定要刪除 ${transferredFiles.length} 個已轉移的來源檔案嗎？\n此操作無法復原。'),
+        content: Text(
+          '確定要將 ${transferredFiles.length} 個已轉移的來源檔案移到$trashName嗎？\n'
+          '可到$trashName還原。',
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(false),
@@ -488,7 +507,7 @@ class HomePage extends ConsumerWidget {
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(true),
             style: TextButton.styleFrom(foregroundColor: Colors.red),
-            child: const Text('刪除'),
+            child: Text('移到$trashName'),
           ),
         ],
       ),
@@ -507,7 +526,7 @@ class HomePage extends ConsumerWidget {
     if (context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('已刪除 $deleted 個來源檔案'),
+          content: Text('已將 $deleted 個來源檔案移到$trashName'),
           backgroundColor: Colors.green.shade700,
           behavior: SnackBarBehavior.floating,
         ),

@@ -39,6 +39,10 @@ dependencies:
   shared_preferences: ^2.3.4
   exif: ^3.3.0
   crypto: ^3.0.8
+  sqlite3: ^3.9.2
+  path_provider: ^2.1.6
+  win32: ^5.15.0
+  ffi: ^2.2.0
 
 dev_dependencies:
   flutter_test:

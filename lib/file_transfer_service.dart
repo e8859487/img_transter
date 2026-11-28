@@ -4,20 +4,59 @@ import 'package:path/path.dart' as p;
 import 'package:intl/intl.dart';
 
 import 'photo_metadata.dart';
+import 'trash.dart';
+
+/// 掃描時略過的系統資料夾（不分大小寫）。轉移監控和找重複檔案共用。
+const skippedDirNames = {
+  r'$recycle.bin',
+  'system volume information',
+  '_duplicates',
+};
+
+/// 遞迴列出資料夾內的檔案（包含子資料夾，例如 DCIM/100APPLE）。
+///
+/// 略過：隱藏檔案與資料夾、系統資料夾、[skipDir] 回傳 true 的資料夾。
+/// 無法讀取的資料夾只透過 [onError] 回報，不會中斷整個掃描。
+Stream<File> walkFiles(
+  Directory dir, {
+  bool Function(String path)? skipDir,
+  void Function(String message)? onError,
+}) async* {
+  final List<FileSystemEntity> entries;
+  try {
+    entries = await dir.list(followLinks: false).toList();
+  } catch (e) {
+    onError?.call('無法讀取資料夾 ${dir.path}: $e');
+    return;
+  }
+  final subDirs = <Directory>[];
+  for (final entity in entries) {
+    final name = p.basename(entity.path);
+    if (name.startsWith('.')) continue;
+    if (entity is File) {
+      yield entity;
+    } else if (entity is Directory) {
+      if (skippedDirNames.contains(name.toLowerCase())) continue;
+      if (skipDir != null && skipDir(entity.path)) continue;
+      subDirs.add(entity);
+    }
+  }
+  for (final sub in subDirs) {
+    yield* walkFiles(sub, skipDir: skipDir, onError: onError);
+  }
+}
 
 class FileTransferService {
+  FileTransferService({TrashFunction? trash}) : _trash = trash ?? moveToTrash;
+
+  /// 移到垃圾桶的函式（測試可注入）。
+  final TrashFunction _trash;
+
   /// Max tasks in queue at any time.
   static const int _maxQueueSize = 30;
 
   /// Number of concurrent transfer workers.
   static const int _concurrency = 3;
-
-  /// 掃描時略過的系統資料夾（不分大小寫）。
-  static const _skippedDirNames = {
-    r'$recycle.bin',
-    'system volume information',
-    '_duplicates',
-  };
 
   Timer? _timer;
   String? _targetPath;
@@ -43,8 +82,13 @@ class FileTransferService {
   void Function(String message)? onLog;
   void Function(String sourcePath)? onFileTransferred;
   void Function(String? fileName, double progress)? onTransferProgress;
+
   /// Parameters: queueSize, remainingFiles (in source, not yet transferred)
   void Function(int queueSize, int remainingFiles)? onQueueStatus;
+
+  /// 轉移並驗證成功：目標檔的路徑、大小、修改時間（毫秒）、SHA-256，用來寫進 hash 索引。
+  void Function(String destPath, int size, int mtime, String sha256)?
+  onFileVerified;
 
   void start({
     required String sourcePath,
@@ -195,34 +239,9 @@ class FileTransferService {
     _previousSizes.addAll(currentFiles);
   }
 
-  /// 遞迴列出資料夾內的檔案（包含子資料夾，例如 DCIM/100APPLE）。
-  ///
-  /// 略過：隱藏檔案與資料夾、系統資料夾、位於來源資料夾內的目標資料夾。
-  /// 無法讀取的資料夾只記錄錯誤，不會中斷整個掃描。
-  Stream<File> _walk(Directory dir) async* {
-    final List<FileSystemEntity> entries;
-    try {
-      entries = await dir.list(followLinks: false).toList();
-    } catch (e) {
-      _log('無法讀取資料夾 ${dir.path}: $e');
-      return;
-    }
-    final subDirs = <Directory>[];
-    for (final entity in entries) {
-      final name = p.basename(entity.path);
-      if (name.startsWith('.')) continue;
-      if (entity is File) {
-        yield entity;
-      } else if (entity is Directory) {
-        if (_skippedDirNames.contains(name.toLowerCase())) continue;
-        if (_isTargetDir(entity.path)) continue;
-        subDirs.add(entity);
-      }
-    }
-    for (final sub in subDirs) {
-      yield* _walk(sub);
-    }
-  }
+  /// 遞迴列出來源資料夾內的檔案，略過位於來源資料夾內的目標資料夾。
+  Stream<File> _walk(Directory dir) =>
+      walkFiles(dir, skipDir: _isTargetDir, onError: _log);
 
   bool _isTargetDir(String path) {
     final target = _targetPath;
@@ -341,7 +360,9 @@ class FileTransferService {
       // Verify：重新讀取目標檔，比對大小與 SHA-256
       final destSize = await destFile.length();
       if (destSize != sourceSize) {
-        _log('[W$workerId] 驗證失敗，大小不符: $fileName (來源: $sourceSize, 目標: $destSize)');
+        _log(
+          '[W$workerId] 驗證失敗，大小不符: $fileName (來源: $sourceSize, 目標: $destSize)',
+        );
         if (await destFile.exists()) await destFile.delete();
         onTransferProgress?.call(null, 0.0);
         _queuedPaths.remove(file.path);
@@ -361,6 +382,12 @@ class FileTransferService {
         await destFile.setLastModified(sourceModified);
       } catch (_) {}
 
+      // 已經算好 SHA-256，寫進找重複檔案的索引
+      try {
+        final mtime = (await destFile.lastModified()).millisecondsSinceEpoch;
+        onFileVerified?.call(destFile.path, destSize, mtime, destHash);
+      } catch (_) {}
+
       _transferredPaths.add(file.path);
       _queuedPaths.remove(file.path);
       onFileTransferred?.call(file.path);
@@ -368,9 +395,13 @@ class FileTransferService {
 
       if (deleteAfterTransfer) {
         await file.delete();
-        _log('[W$workerId] 已轉移並刪除: $fileName -> $yearStr/$monthStr/ (${capture.sourceLabel})');
+        _log(
+          '[W$workerId] 已轉移並刪除: $fileName -> $yearStr/$monthStr/ (${capture.sourceLabel})',
+        );
       } else {
-        _log('[W$workerId] 已轉移: $fileName -> $yearStr/$monthStr/ (${capture.sourceLabel})');
+        _log(
+          '[W$workerId] 已轉移: $fileName -> $yearStr/$monthStr/ (${capture.sourceLabel})',
+        );
       }
     } catch (e) {
       _log('[W$workerId] 轉移失敗 $fileName: $e');
@@ -381,15 +412,16 @@ class FileTransferService {
     }
   }
 
+  /// 一鍵刪除來源：移到垃圾桶（可還原）。回傳處理成功的檔案數（已不存在的也算）。
   Future<int> deleteFiles(List<String> paths) async {
     int deleted = 0;
     for (final path in paths) {
       try {
         final file = File(path);
         if (await file.exists()) {
-          await file.delete();
+          await _trash(path);
           deleted++;
-          _log('已刪除來源: ${p.basename(path)}');
+          _log('已移到垃圾桶 (來源): ${p.basename(path)}');
         } else {
           deleted++;
         }

@@ -110,21 +110,42 @@ void main() {
       });
 
       test(
-        '3.2: deleteFiles (One-click delete) removes multiple source files',
+        '3.2: deleteFiles (One-click delete) moves source files to the trash',
         () async {
-          // Create files manually
+          // 注入假的垃圾桶：記下路徑並把檔案搬走
+          final trashed = <String>[];
+          final trashService = FileTransferService(
+            trash: (path) async {
+              trashed.add(path);
+              await File(path).delete();
+            },
+          );
           final f1 = File(p.join(sourcePath, 'f1.jpg'));
           final f2 = File(p.join(sourcePath, 'f2.jpg'));
           await f1.writeAsString('c1');
           await f2.writeAsString('c2');
 
-          final count = await service.deleteFiles([f1.path, f2.path]);
+          final count = await trashService.deleteFiles([f1.path, f2.path]);
 
           expect(count, equals(2));
+          expect(trashed, [f1.path, f2.path]);
           expect(f1.existsSync(), isFalse);
           expect(f2.existsSync(), isFalse);
         },
       );
+
+      test('3.3: deleteFiles keeps the file when the trash fails', () async {
+        final failing = FileTransferService(
+          trash: (path) async => throw const FileSystemException('no trash'),
+        );
+        final f1 = File(p.join(sourcePath, 'f1.jpg'));
+        await f1.writeAsString('c1');
+
+        final count = await failing.deleteFiles([f1.path]);
+
+        expect(count, 0);
+        expect(f1.existsSync(), isTrue);
+      });
     });
 
     // --- Feature 4: Progress Reporting ---
@@ -420,6 +441,27 @@ void main() {
           lessThan(2),
         );
       });
+
+      test(
+        'reports the verified SHA-256 so it can go into the hash index',
+        () async {
+          final file = File(p.join(sourcePath, 'idx.jpg'));
+          await file.writeAsString('index me');
+          final verified = <(String, int, int, String)>[];
+          service.onFileVerified = (path, size, mtime, sha) =>
+              verified.add((path, size, mtime, sha));
+
+          _start(service, sourcePath, targetPath);
+          await _waitFor(() => verified.isNotEmpty);
+
+          final (path, size, mtime, sha) = verified.single;
+          final dest = File(path);
+          expect(p.basename(path), 'idx.jpg');
+          expect(size, dest.lengthSync());
+          expect(mtime, dest.lastModifiedSync().millisecondsSinceEpoch);
+          expect(sha, await sha256OfFile(dest));
+        },
+      );
     });
   });
 }
